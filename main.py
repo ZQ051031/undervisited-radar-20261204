@@ -1,0 +1,256 @@
+"""Undervisited Radar: rank the games most likely to break out.
+
+Reads one snapshot (JSON) per case from the input directory and writes a
+ranked shortlist of at most 10 eligible game ids (visits under 25,000) to
+the output directory.  The ranking scores each game with one of two small
+logistic models fitted on the twelve public practice snapshots: one for
+established games with a full two weeks of history, one for fresh launches
+with seven or fewer days of visits.  A launch is only trusted when the
+week as a whole is growing; a game whose recent days collapse after a
+spike, or a launch already fading from its first day, is never picked.
+Only games whose score clears a fixed bar are listed, so a week where
+nothing is really moving gets an empty list.  Pure standard library,
+deterministic, no network.
+"""
+
+import json
+import math
+import os
+import sys
+
+INPUT_DIR = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+OUTPUT_DIR = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+THRESHOLD = 0.1
+MAX_PICKS = 10
+LAUNCH_GATE = 0.05
+LAUNCH_GATE_FRAC = 0.6
+
+# Logistic model for established games (more than 7 days of visits).
+STEADY = {
+    "feats": ["log_lvl", "log_last", "slope_mf", "slope14_mf", "log_spike",
+              "fading", "nz", "log_age", "fav", "sess", "log_need", "plat",
+              "est_med", "frac_grow", "slope_x_frac", "lvl_x_frac",
+              "fav_x_slope"],
+    "w": [0.839519, 0.469158, 0.064624, 0.565821, -0.438592, -0.632549,
+          0.640846, -0.001184, 0.295571, 0.157421, 0.316602, -0.025073,
+          -0.028639, -0.018738, 0.244876, 0.71792, 0.242925],
+    "b": -5.180428,
+    "mu": [1.915808, 1.95974, 0.021394, 0.05955, 0.345207, 0.159711,
+           0.973504, 1.766682, 0.052471, 0.466813, 4.96741, 0.026244,
+           -0.00079, 0.479033, 0.018532, 0.910599, 0.001186],
+    "sd": [0.631316, 0.682786, 0.139478, 0.145328, 0.366338, 0.366338,
+           0.086019, 0.52308, 0.029638, 0.257919, 0.0322, 0.022138,
+           0.018802, 0.294482, 0.081749, 0.657152, 0.008381],
+}
+
+# Logistic model for fresh launches (seven or fewer days of visits).
+LAUNCH = {
+    "feats": ["log_lvl", "log_last", "log_m3", "slope_mf", "log_spike",
+              "nz", "log_age", "fav", "sess", "log_need", "launch",
+              "rise_launch", "last_over_first", "plat", "est_med",
+              "frac_grow", "launch_x_frac", "rise_x_frac"],
+    "w": [0.315053, 0.451554, 0.175561, 0.303218, 0.490625, -0.19589,
+          -0.410346, 0.396035, 0.555096, 0.502631, 0.0, -0.212371,
+          0.519692, -0.193112, 0.461934, 0.399497, 0.399497, -0.033919],
+    "b": -4.439962,
+    "mu": [2.537521, 2.525211, 2.435654, 0.363896, 2.516825, 0.239397,
+           0.464649, 0.05245, 0.445486, 4.991334, 1.0, 0.46875, 1.03175,
+           0.024469, -0.002032, 0.460912, 0.460912, 0.227546],
+    "sd": [0.449199, 0.441671, 0.482535, 0.291539, 0.611951, 0.117637,
+           0.242545, 0.030883, 0.259314, 0.010748, 0.0, 0.499022, 0.432199,
+           0.021144, 0.018212, 0.28401, 0.28401, 0.313523],
+}
+
+
+def median(values):
+    vals = sorted(values)
+    n = len(vals)
+    if n == 0:
+        return 0.0
+    mid = n // 2
+    if n % 2:
+        return float(vals[mid])
+    return (vals[mid - 1] + vals[mid]) / 2.0
+
+
+def log_slope(series):
+    """Slope of log(max(x, 1)) against the day index."""
+    n = len(series)
+    if n < 2:
+        return 0.0
+    xs = list(range(n))
+    ys = [math.log(max(float(v), 1.0)) for v in series]
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    den = sum((x - mx) ** 2 for x in xs)
+    if den == 0:
+        return 0.0
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+
+
+def median_filter3(series):
+    out = []
+    for i in range(len(series)):
+        window = series[max(0, i - 1):i + 2]
+        out.append(median(window))
+    return out
+
+
+def clip(value, low, high):
+    return low if value < low else high if value > high else value
+
+
+def week_features(games):
+    """Platform-wide drift, from every game and from established games."""
+    if not games:
+        return {"plat": 0.0, "est_med": 0.0, "frac_grow": 0.0}
+    n_days = len(games[0].get("daily_visits") or [0])
+    totals = []
+    for d in range(n_days):
+        total = 0
+        for g in games:
+            daily = g.get("daily_visits") or []
+            if d < len(daily):
+                total += daily[d]
+        totals.append(total)
+    plat = log_slope(totals)
+    est_slopes = [log_slope(g.get("daily_visits") or [])
+                  for g in games if (g.get("visits") or 0) >= 25000]
+    if est_slopes:
+        est_med = median(est_slopes)
+        frac_grow = sum(1 for s in est_slopes if s > 0) / len(est_slopes)
+    else:
+        est_med = 0.0
+        frac_grow = 0.0
+    return {"plat": plat, "est_med": est_med, "frac_grow": frac_grow}
+
+
+def game_features(game, wf):
+    daily = game.get("daily_visits") or []
+    visits = game.get("visits") or 0
+    nonzero = [v for v in daily if v > 0]
+    nz_count = len(nonzero)
+    last7_nonzero = [v for v in daily[-7:] if v > 0]
+    level = median(last7_nonzero) if last7_nonzero else 0.0
+    level14 = median(nonzero) if nonzero else 0.0
+    med_all = median(daily) if daily else 0.0
+    spike = (max(daily) / max(med_all, 1.0)) if daily else 1.0
+    filtered = median_filter3([float(v) for v in daily])
+    slope_mf = clip(log_slope(filtered[-7:]), -0.5, 0.6)
+    slope14_mf = clip(log_slope(filtered), -0.5, 0.6)
+    if nz_count <= 2:
+        # One or two days of history carry no trend information: the
+        # log-slope of a series that jumps from zero to a launch day
+        # saturates at the cap for almost every such game, breakout or
+        # not, so it must not drive the score.  Level, favorites and
+        # session length decide these games instead.
+        slope_mf = 0.0
+        slope14_mf = 0.0
+    peak = max(daily[-7:]) if daily else 0
+    fading = 1.0 if (peak > 0 and daily and daily[-1] < 0.5 * peak) else 0.0
+    first = nonzero[0] if nonzero else 0
+    last = daily[-1] if daily else 0
+    is_launch = 1.0 if (nz_count <= 7 and
+                        (game.get("days_since_release") or 0) <= 8) else 0.0
+    decl_launch = 1.0 if (is_launch and nz_count >= 3 and
+                          last < 0.7 * first) else 0.0
+    rise_launch = 1.0 if (is_launch and nz_count >= 2 and
+                          last >= 0.9 * first) else 0.0
+    fav = (game.get("favorites") or 0) / max(visits, 1)
+    need = max(100000 - visits, 1)
+    feats = {
+        "log_lvl": math.log10(level + 1),
+        "log_lvl14": math.log10(level14 + 1),
+        "log_last": math.log10(last + 1),
+        "log_m3": math.log10(sum(daily[-3:]) / 3.0 + 1) if daily else 0.0,
+        "slope_mf": slope_mf,
+        "slope14_mf": slope14_mf,
+        "log_spike": math.log10(spike),
+        "fading": fading,
+        "nz": nz_count / 14.0,
+        "log_age": math.log10(game.get("days_since_release") or 1),
+        "fav": fav,
+        "sess": (game.get("avg_session_min") or 0) / 30.0,
+        "log_need": math.log10(need),
+        "launch": is_launch,
+        "decl_launch": decl_launch,
+        "rise_launch": rise_launch,
+        "last_over_first": last / max(first, 1),
+        "plat": wf["plat"],
+        "est_med": wf["est_med"],
+        "frac_grow": wf["frac_grow"],
+    }
+    feats["slope_x_frac"] = feats["slope_mf"] * feats["frac_grow"]
+    feats["lvl_x_frac"] = feats["log_lvl"] * feats["frac_grow"]
+    feats["launch_x_frac"] = feats["launch"] * feats["frac_grow"]
+    feats["rise_x_frac"] = feats["rise_launch"] * feats["frac_grow"]
+    feats["fav_x_slope"] = feats["fav"] * feats["slope_mf"]
+    return feats, nz_count
+
+
+def predict(model, feats):
+    total = model["b"]
+    for name, w, mu, sd in zip(model["feats"], model["w"],
+                               model["mu"], model["sd"]):
+        if sd < 1e-6:
+            z = 0.0
+        else:
+            z = (feats.get(name, 0.0) - mu) / sd
+        total += w * z
+    if total >= 0:
+        return 1.0 / (1.0 + math.exp(-total))
+    exp_total = math.exp(total)
+    return exp_total / (1.0 + exp_total)
+
+
+def rank_snapshot(snapshot):
+    games = snapshot.get("games") or []
+    wf = week_features(games)
+    scored = []
+    for game in games:
+        visits = game.get("visits") or 0
+        if visits >= 25000:
+            continue
+        feats, nz_count = game_features(game, wf)
+        model = LAUNCH if nz_count <= 7 else STEADY
+        score = predict(model, feats)
+        if nz_count <= 7 and wf["frac_grow"] < LAUNCH_GATE_FRAC:
+            score *= LAUNCH_GATE
+        if feats["fading"] > 0.5 or feats["decl_launch"] > 0.5:
+            score = 0.0
+        scored.append((score, str(game.get("id"))))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [gid for score, gid in scored
+            if score >= THRESHOLD][:MAX_PICKS]
+
+
+def main():
+    in_dir = INPUT_DIR
+    out_dir = OUTPUT_DIR
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError:
+        pass
+    try:
+        names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
+    except OSError:
+        names = []
+    if not names and len(sys.argv) > 1:
+        names = [sys.argv[1]]
+    for name in names:
+        stem = name[:-3] if name.endswith(".in") else name
+        out_path = os.path.join(out_dir, stem + ".out")
+        ranked = []
+        try:
+            with open(os.path.join(in_dir, name), "r",
+                      encoding="utf-8") as handle:
+                snapshot = json.load(handle)
+            ranked = rank_snapshot(snapshot)
+        except Exception:
+            ranked = []
+        with open(out_path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"ranked": ranked}))
+
+
+if __name__ == "__main__":
+    main()
