@@ -8,9 +8,32 @@ established games with a full two weeks of history, one for fresh launches
 with seven or fewer days of visits.  A launch is only trusted when the
 week as a whole is growing; a game whose recent days collapse after a
 spike, or a launch already fading from its first day, is never picked.
-Only games whose score clears a fixed bar are listed, so a week where
+Only games whose score clears the week's bar are listed, so a week where
 nothing is really moving gets an empty list.  Pure standard library,
 deterministic, no network.
+
+Two rules learned from the practice snapshots, on top of the models:
+
+- The bar is higher in a middling week.  In a normal week the model is
+  confident enough that the tail of its list, scores just above the base
+  bar, is almost all games that fall short, and listing them only dilutes
+  the score; a slightly higher bar there trims them.  In a quiet week
+  scores run compressed, so the bar stays low rather than throwing away
+  the few real breakouts, and in a viral week the ten-pick cap binds
+  before the bar does.  The week is read from the snapshot itself, from
+  the share of established games whose daily visits are rising.
+- A launch the model is very sure about is rescued from the week gate.
+  The gate multiplies every launch score by 0.05 when the week is not
+  growing, which is right for the ordinary launch: in a quiet or normal
+  week a middling launch score is as often a dud as a breakout (in the
+  practice set, non-viral launches scored 0.15 to 0.40 split about
+  evenly between breakouts and duds).  But a launch scored at 0.40 or
+  above is a different animal -- across the practice snapshots no
+  launch scored that high outside a viral week except one, and it broke
+  out, while launch scores in dead weeks never come near 0.40.  So a
+  launch at or above 0.40 keeps its score as the model scored it, gate
+  or no gate.  The traps still apply after the rescue: a rescued launch
+  that is fading is zeroed like any other.
 """
 
 import json
@@ -24,6 +47,17 @@ THRESHOLD = 0.1
 MAX_PICKS = 10
 LAUNCH_GATE = 0.05
 LAUNCH_GATE_FRAC = 0.6
+# In a middling (normal) week the bar is higher: the model's tail there
+# is mostly games that fall short, and listing them only dilutes the
+# score.  The week is middling when the share of established games
+# growing sits between these bounds (viral weeks are near 0.9, quiet
+# near 0.3, dead near 0.15).
+NORMAL_BAR = 0.12
+NORMAL_FRAC_LOW = 0.45
+NORMAL_FRAC_HIGH = 0.65
+# A launch scored this high keeps its score even when the week gate
+# would otherwise shrink it to a twentieth.
+RESCUE_SCORE = 0.40
 
 # Logistic model for established games (more than 7 days of visits).
 STEADY = {
@@ -203,9 +237,23 @@ def predict(model, feats):
     return exp_total / (1.0 + exp_total)
 
 
+def score_bar(frac_grow):
+    """The score a game must clear to be listed, for this week's kind.
+
+    Middling weeks get the higher bar; every other kind keeps the base
+    bar, because their scores run compressed (quiet weeks) or the pick
+    cap binds first (viral weeks), or nothing should be listed at all
+    (dead weeks, where the bar is what keeps the list empty).
+    """
+    if NORMAL_FRAC_LOW <= frac_grow < NORMAL_FRAC_HIGH:
+        return NORMAL_BAR
+    return THRESHOLD
+
+
 def rank_snapshot(snapshot):
     games = snapshot.get("games") or []
     wf = week_features(games)
+    bar = score_bar(wf["frac_grow"])
     scored = []
     for game in games:
         visits = game.get("visits") or 0
@@ -214,14 +262,18 @@ def rank_snapshot(snapshot):
         feats, nz_count = game_features(game, wf)
         model = LAUNCH if nz_count <= 7 else STEADY
         score = predict(model, feats)
-        if nz_count <= 7 and wf["frac_grow"] < LAUNCH_GATE_FRAC:
+        # Order matters: the rescue is judged on the raw score, before
+        # the week gate shrinks it; the traps are applied last, so a
+        # rescued launch that is fading is still zeroed.
+        if nz_count <= 7 and score < RESCUE_SCORE and \
+                wf["frac_grow"] < LAUNCH_GATE_FRAC:
             score *= LAUNCH_GATE
         if feats["fading"] > 0.5 or feats["decl_launch"] > 0.5:
             score = 0.0
         scored.append((score, str(game.get("id"))))
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [gid for score, gid in scored
-            if score >= THRESHOLD][:MAX_PICKS]
+            if score >= bar][:MAX_PICKS]
 
 
 def main():
