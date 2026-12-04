@@ -8,7 +8,7 @@ One snapshot in, one shortlist out. `main.py` reads a snapshot of Roblox
 game records and names the games under 25,000 visits most likely to pass
 100,000 visits within the next 30 days, likeliest first, at most ten.
 It is a single self-contained Python 3 program using only the standard
-library: no network, no randomness, no dependencies, about 0.01 seconds
+library: no network, no randomness, no dependencies, about 0.02 seconds
 per snapshot, and two runs over the same snapshot write byte-identical
 output.
 
@@ -97,12 +97,96 @@ the practice set is worthless against hidden weeks:
   no gate) gained p06 but lost p02 and p04 to dud launches and, with
   no gate at all, broke a dead week. It was not kept.
 
-What is still lost, honestly: **p01 stays at 0.000.** Its two
-breakouts sit at the noise floor — a three-day launch declining from
-its first day (which the fading trap excludes, correctly in 49 of 50
-such cases) and a steady grower the model ranks behind a near-miss
-that fell 13,000 visits short. No rule tested separates them without
-breaking another case, so version 2 does not chase p01.
+Version 2 scored 68.48 and left exactly one case failing: p01 at
+0.000.
+
+## What the third version changed, and why
+
+Version 3 attacks p01, and only p01. Its two breakouts sit at the
+noise floor, and they fail for different reasons:
+
+- **g45301, a steady grower**, sits at 24,686 visits with fourteen
+  days of rising daily visits (slope +0.126 over the last week) and
+  broke out at 105,431. The model scores it 0.0498 — fifth in the
+  snapshot, behind four games that fell short — because its biggest
+  penalty is the gap to 100,000 visits itself: at 24,686 visits the
+  model treats it as too far away, even though its trend covers the
+  gap. The near-miss ahead of it, listed alone, finished at 86,750
+  visits, 13,000 short.
+- **g91975, a three-day launch** declining 1,195 to 810 visits from
+  its first day, broke out at 108,644. The fading-launch trap zeroes
+  it, correctly in about 49 of 50 such cases, and its raw score of
+  0.0318 is below the bar anyway. Nothing separates it from the
+  dozens of declining launches that fizzle, so version 3 does not
+  chase it.
+
+The new rule is a quiet-week projection rescue, and it works because
+of the scoring arithmetic, not because the model was retuned. In a
+quiet week the list is short and the score's denominator is set by
+the larger of the number of picks and the number of breakouts, so
+appending a second pick to a one-pick list in a two-breakout week
+costs nothing if the extra pick is a dud — the denominator does not
+grow — and lifts the case from 0.000 to 0.387 if it breaks out. The
+rescue fires only when the week is quiet (growing share under 0.45)
+and the top model score clears the bar at all. That second condition
+is what keeps dead weeks empty: no game in a practice dead week
+scores anywhere near the bar (the highest model score across the
+three is 0.074, against a bar of 0.10). Among the model's top five
+games, the one whose trend-adjusted projection — today's visits plus
+thirty days at the median level of the last week, growing at the
+median-filtered slope, capped at 0.05, for seven days and then flat —
+runs highest is appended if it is not already listed. The top-five
+restriction is what makes the pick model-plausible: without it, the
+rescue appends a high-projection spike and the total falls below
+version 2.
+
+In the practice set the rescue changes exactly one case: p01, where
+it appends g45301 after the near-miss, and p01 rises from 0.000 to
+0.387. Every other case scores exactly as before, including all three
+dead weeks, which stay empty. The rule is not a knife edge: the same
+total results for a top-five or top-ten window, any slope cap from
+0.03 to 0.10, seven or fourteen growth days, and the level taken as
+the median or as the last-three-day average. Leave-one-snapshot-out
+validation, choosing parameters on the other eleven snapshots with
+the simplest working configuration breaking ties, gives the same
+total (71.58), and the chosen rule never hurts any held-out snapshot.
+
+One honest caveat: the rule fires on only one practice snapshot, so
+the snapshots outside p01 carry no information about its parameters
+and the leave-one-out result depends on the tie-break — with a
+deliberately hostile tie-break it falls to 67.85. What the validation
+does show is that the rule's blast radius is confined by
+construction to quiet weeks with a leader, that it appends at most
+one game, and that its single firing catches a real breakout. The
+downside on a hidden quiet week is bounded the same way: one extra
+pick, only when the model already ranks the game in its top five.
+
+Ideas tried for p01 and rejected in this round:
+
+- **Clipping the gap penalty** in the steady model (the log-need
+  z-score) lifts p01 only a little while dropping p02 and p04 below
+  their bars and breaking a dead week, because it boosts every
+  high-visits game including the misses ahead of g45301.
+- **Adding a slope bonus to the model score** drops p02 and p04 at
+  small weights and breaks dead weeks at larger ones. Ranking the
+  top five by slope alone is no better: it appends g45301 in p01 but
+  also appends a one-day explosion (g23783, slope +0.556) in p02,
+  dropping p02 from 0.469 to 0.390 — below its bar — and costing
+  0.63 points overall. Trend alone cannot tell a breakout from a
+  spike; only the projection, which multiplies level by trend, can.
+- **Adding a projection bonus to the score** breaks all three dead
+  weeks, because the games a projection rescues are exactly the
+  games that fill dead weeks.
+- **Ranking by flat projection alone** (visits plus thirty days at
+  the recent rate, no model) scores between 3.11 and 7.11 total: the
+  top projections in every snapshot are fading spikes the model's
+  traps correctly exclude. The projection only works in combination
+  with the model's top five and its traps.
+
+What is still lost, honestly: **p01 still fails its bar at 0.387**,
+and g91975 is unrecoverable by any rule tested — a declining
+three-day launch that breaks out is indistinguishable, from the
+snapshot alone, from the dozens that do not.
 
 ## The program
 
@@ -111,7 +195,9 @@ breaking another case, so version 2 does not chase p01.
 `MAKEFUN_OUTPUT_DIR` (default `/output`). For each `*.in` file it
 parses the snapshot, scores every eligible game with the model for
 its archetype, applies the week gate (with the high-confidence launch
-rescue), the trap exclusions, and the week's score bar, and writes
+rescue), the trap exclusions, and the week's score bar, and in a
+quiet week with a leader appends the highest-projection game from
+the model's top five if it is not already listed, then writes
 `{"ranked": [...]}` to the matching `.out` file. If a snapshot
 cannot be read, it writes an empty list rather than crashing, so one
 bad case can never take down the run.
@@ -131,25 +217,25 @@ Scored with the kit's own checker on all thirteen public examples
 | case | score | bar | | case | score | bar | |
 | ---- | ----- | --- | --- | ---- | ----- | --- | --- |
 | ex1  | 1.000 | 1.0 | pass | p07  | 0.637 | 0.4 | pass |
-| p01  | 0.000 | 0.4 | fail | p08  | 0.864 | 0.4 | pass |
+| p01  | 0.387 | 0.4 | fail | p08  | 0.864 | 0.4 | pass |
 | p02  | 0.469 | 0.4 | pass | p09  | 0.708 | 0.4 | pass |
 | p03  | 0.765 | 0.4 | pass | p10  | 1.000 | 0.4 | pass |
 | p04  | 0.485 | 0.4 | pass | p11  | 1.000 | 0.4 | pass |
 | p05  | 0.586 | 0.4 | pass | p12  | 1.000 | 0.4 | pass |
 | p06  | 0.545 | 0.4 | pass | | | | |
 
-Total **68.48 out of 100**, with 12 of 13 cases passing their bar
-(version 1: 66.63, 11 of 13). The two rules changed p04 (0.415 to
-0.485) and p06 (0.384 to 0.545); every other case scores exactly as
-before, and no case that passed before now fails. These are
-practice scores: the models were fitted on these twelve snapshots,
-so they are an in-sample measure, and the hidden weeks are simulated
-weeks the program has never seen.
+Total **71.58 out of 100**, with 12 of 13 cases passing their bar
+(version 2: 68.48, 12 of 13; version 1: 66.63, 11 of 13). The only
+change from version 2 is p01 (0.000 to 0.387); every other case
+scores exactly as before, and no case that passed before now fails.
+These are practice scores: the models were fitted on these twelve
+snapshots, so they are an in-sample measure, and the hidden weeks
+are simulated weeks the program has never seen.
 
 ## Files
 
 - `main.py` — the whole entry: feature extraction, both fitted models,
   week gating with the launch rescue, trap exclusions, the week's
-  score bar, ranking.
+  score bar, the quiet-week projection rescue, ranking.
 - `README.md` — this file.
 - `LICENSE` — MIT.

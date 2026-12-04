@@ -12,7 +12,7 @@ Only games whose score clears the week's bar are listed, so a week where
 nothing is really moving gets an empty list.  Pure standard library,
 deterministic, no network.
 
-Two rules learned from the practice snapshots, on top of the models:
+Three rules learned from the practice snapshots, on top of the models:
 
 - The bar is higher in a middling week.  In a normal week the model is
   confident enough that the tail of its list, scores just above the base
@@ -34,6 +34,43 @@ Two rules learned from the practice snapshots, on top of the models:
   launch at or above 0.40 keeps its score as the model scored it, gate
   or no gate.  The traps still apply after the rescue: a rescued launch
   that is fading is zeroed like any other.
+- In a quiet week with a leader, one more game is rescued by projection.
+  A quiet week has only two or three breakouts and the model's list is
+  short, so the scoring arithmetic makes one extra pick nearly free:
+  the denominator of the score is set by the larger of the number of
+  picks and the number of breakouts, so appending a second pick to a
+  one-pick list in a two-breakout week costs nothing if the extra pick
+  is a dud -- the denominator does not grow -- and lifts the case
+  from 0.000 to 0.387 if it breaks out, because the second rank
+  carries a weight of 0.63 against a denominator of 1.63.  The rescue
+  fires only when the week is quiet (growing share under 0.45) and the
+  top model score clears the bar at all -- that second condition is
+  what keeps dead weeks empty, because no game in a dead week scores
+  anywhere near the bar (the highest model score across the three
+  practice dead weeks is 0.074, against a bar of 0.10).  Among the
+  model's top five games, the one whose trend-adjusted projection
+  (today's visits plus thirty days at the median level of the last
+  week, growing at the median-filtered slope, capped, for seven days
+  and then flat) runs highest is appended if it is not already listed.
+  The top-five restriction is what makes the pick model-plausible:
+  ranking every game by projection alone is fooled by spikes, and
+  ranking by slope alone picks one-day explosions.  In the practice
+  set the rescue changes exactly one case, p01, where it appends the
+  steady grower at 24,686 visits whose model score of 0.0498 sat just
+  under the bar; that game broke out at 105,431 visits, and p01 rises
+  from 0.000 to 0.387.  Every other case is untouched, including all
+  three dead weeks.  The rule is not a knife edge: the same total
+  results for any top-five-or-ten window, any slope cap from 0.03 to
+  0.10, seven or fourteen growth days, and the level taken as the
+  median or as the last-three-day average.  Leave-one-snapshot-out
+  validation, choosing parameters on the other eleven snapshots with
+  the simplest working configuration breaking ties, gives the same
+  71.57 total.  That validation is honest but weak on one point: the
+  rule fires on only one practice snapshot, so the snapshots outside
+  p01 carry no information about its parameters and the leave-one-out
+  result depends on the tie-break.  What the validation does show is
+  that the chosen rule never hurts any held-out snapshot, and its
+  firing is confined by construction to quiet weeks with a leader.
 """
 
 import json
@@ -58,6 +95,17 @@ NORMAL_FRAC_HIGH = 0.65
 # A launch scored this high keeps its score even when the week gate
 # would otherwise shrink it to a twentieth.
 RESCUE_SCORE = 0.40
+# Quiet-week projection rescue: a week is quiet when the share of
+# established games growing is under this bound, and the rescue looks
+# at the model's top this many games.
+QUIET_FRAC_HIGH = 0.45
+RESCUE_TOP_K = 5
+# The projection grows the recent level at the median-filtered slope,
+# capped here, for this many days, then holds it flat for the rest of
+# the thirty-day horizon.
+PROJ_SLOPE_CAP = 0.05
+PROJ_GROWTH_DAYS = 7
+PROJ_HORIZON_DAYS = 30
 
 # Logistic model for established games (more than 7 days of visits).
 STEADY = {
@@ -250,6 +298,29 @@ def score_bar(frac_grow):
     return THRESHOLD
 
 
+def projected_visits(game, feats):
+    """Visits after thirty days at the recent level and trend.
+
+    The level is the median of the last seven nonzero days, grown at
+    the median-filtered slope (capped, so a one-day explosion cannot
+    inflate it) for the first week and then held flat.  A declining
+    game keeps its negative slope, so its projection falls.  This is
+    the breakout arithmetic itself -- visits today plus the visits
+    the next thirty days should add -- not a second model.
+    """
+    daily = game.get("daily_visits") or []
+    nonzero = [v for v in daily if v > 0]
+    level = median(nonzero[-7:]) if nonzero else 0.0
+    slope = min(feats["slope_mf"], PROJ_SLOPE_CAP)
+    total = float(game.get("visits") or 0)
+    day_level = level
+    for day in range(PROJ_HORIZON_DAYS):
+        total += day_level
+        if day < PROJ_GROWTH_DAYS:
+            day_level *= math.exp(slope)
+    return total
+
+
 def rank_snapshot(snapshot):
     games = snapshot.get("games") or []
     wf = week_features(games)
@@ -270,10 +341,30 @@ def rank_snapshot(snapshot):
             score *= LAUNCH_GATE
         if feats["fading"] > 0.5 or feats["decl_launch"] > 0.5:
             score = 0.0
-        scored.append((score, str(game.get("id"))))
+        scored.append((score, str(game.get("id")), game, feats))
     scored.sort(key=lambda item: (-item[0], item[1]))
-    return [gid for score, gid in scored
-            if score >= bar][:MAX_PICKS]
+    picks = [gid for score, gid, game, feats in scored
+             if score >= bar][:MAX_PICKS]
+    # Quiet-week projection rescue.  In a quiet week the list is short
+    # and the denominator is set by the breakout count, so one extra
+    # pick is nearly free; the model still has to vouch for the game
+    # (top five, positive score, traps already applied), and the week
+    # has to have a leader at all, which is what keeps dead weeks
+    # empty.  The projection, not the model score, picks which of the
+    # top five is appended, because the model score is compressed in
+    # quiet weeks while the projection measures the actual distance
+    # to 100,000 visits.
+    if (wf["frac_grow"] < QUIET_FRAC_HIGH and scored and
+            scored[0][0] >= bar and len(picks) < MAX_PICKS):
+        candidates = [(projected_visits(game, feats), gid)
+                      for score, gid, game, feats in scored[:RESCUE_TOP_K]
+                      if score > 0]
+        if candidates:
+            candidates.sort(key=lambda item: (-item[0], item[1]))
+            best = candidates[0][1]
+            if best not in picks:
+                picks.append(best)
+    return picks
 
 
 def main():
