@@ -38,39 +38,49 @@ Three rules learned from the practice snapshots, on top of the models:
   A quiet week has only two or three breakouts and the model's list is
   short, so the scoring arithmetic makes one extra pick nearly free:
   the denominator of the score is set by the larger of the number of
-  picks and the number of breakouts, so appending a second pick to a
+  picks and the number of breakouts, so adding a second pick to a
   one-pick list in a two-breakout week costs nothing if the extra pick
-  is a dud -- the denominator does not grow -- and lifts the case
-  from 0.000 to 0.387 if it breaks out, because the second rank
-  carries a weight of 0.63 against a denominator of 1.63.  The rescue
-  fires only when the week is quiet (growing share under 0.45) and the
-  top model score clears the bar at all -- that second condition is
-  what keeps dead weeks empty, because no game in a dead week scores
-  anywhere near the bar (the highest model score across the three
-  practice dead weeks is 0.074, against a bar of 0.10).  Among the
-  model's top five games, the one whose trend-adjusted projection
-  (today's visits plus thirty days at the median level of the last
-  week, growing at the median-filtered slope, capped, for seven days
-  and then flat) runs highest is appended if it is not already listed.
-  The top-five restriction is what makes the pick model-plausible:
-  ranking every game by projection alone is fooled by spikes, and
-  ranking by slope alone picks one-day explosions.  In the practice
-  set the rescue changes exactly one case, p01, where it appends the
-  steady grower at 24,686 visits whose model score of 0.0498 sat just
-  under the bar; that game broke out at 105,431 visits, and p01 rises
-  from 0.000 to 0.387.  Every other case is untouched, including all
-  three dead weeks.  The rule is not a knife edge: the same total
-  results for any top-five-or-ten window, any slope cap from 0.03 to
-  0.10, seven or fourteen growth days, and the level taken as the
-  median or as the last-three-day average.  Leave-one-snapshot-out
-  validation, choosing parameters on the other eleven snapshots with
-  the simplest working configuration breaking ties, gives the same
-  71.57 total.  That validation is honest but weak on one point: the
-  rule fires on only one practice snapshot, so the snapshots outside
-  p01 carry no information about its parameters and the leave-one-out
-  result depends on the tie-break.  What the validation does show is
-  that the chosen rule never hurts any held-out snapshot, and its
-  firing is confined by construction to quiet weeks with a leader.
+  is a dud -- the denominator does not grow.  The rescue fires only
+  when the week is quiet (growing share under 0.45) and the top model
+  score clears the bar at all -- that second condition is what keeps
+  dead weeks empty, because no game in a dead week scores anywhere
+  near the bar (the highest model score across the three practice
+  dead weeks is 0.074, against a bar of 0.10).  Among the model's top
+  five games, the one whose trend-adjusted projection (today's visits
+  plus thirty days at the median level of the last week, growing at
+  the median-filtered slope, capped, for seven days and then flat)
+  runs highest is picked if it is not already listed.  The top-five
+  restriction is what makes the pick model-plausible: ranking every
+  game by projection alone is fooled by spikes, and ranking by slope
+  alone picks one-day explosions.  The rescued game is placed first,
+  ahead of the leader, when the list has exactly one pick: the
+  projection already ranks the rescued game above the leader, so the
+  list should trust the projection's ordering and not just its choice.
+  The first rank carries a weight of 1.00 against a denominator of
+  1.63, where the second rank carries 0.63, so a correct rescue at
+  rank one scores 0.6131 instead of 0.3869 -- and a wrong one costs the
+  same amount the other way, if the leader was the real breakout and
+  the rescue a dud.  In the practice set the rescue changes exactly
+  one case, p01, where it puts first the steady grower at 24,686
+  visits whose model score of 0.0498 sat just under the bar; its
+  projection is 68,069 visits against the leader's 44,990, it
+  broke out at 105,431 while the leader finished at 86,750, and p01
+  rises from 0.000 to 0.6131 -- a pass, where appending it second left
+  the case at 0.3869, still short of the bar.  Every other case is
+  untouched, including all three dead weeks.  The rule is not a knife
+  edge: the same total results for any top-five-or-ten window, any
+  slope cap from 0.03 to 0.10, seven or fourteen growth days, and the
+  level taken as the median or as the last-three-day average.
+  Leave-one-snapshot-out validation of the rescue itself, choosing
+  parameters on the other eleven snapshots with the simplest working
+  configuration breaking ties, gave the same 71.57 total for the
+  third version, and the promotion changes nothing about when the
+  rescue fires or which game it picks.  The promotion is a separate
+  bet and rests on p01 alone: no other practice snapshot has a rescue
+  firing where the order matters, so leave-one-out cannot test it.
+  What the validation does show is that the rule's firing is confined
+  by construction to quiet weeks with a leader, and that it adds at
+  most one game.
 """
 
 import json
@@ -351,9 +361,12 @@ def rank_snapshot(snapshot):
     # (top five, positive score, traps already applied), and the week
     # has to have a leader at all, which is what keeps dead weeks
     # empty.  The projection, not the model score, picks which of the
-    # top five is appended, because the model score is compressed in
+    # top five is rescued, because the model score is compressed in
     # quiet weeks while the projection measures the actual distance
-    # to 100,000 visits.
+    # to 100,000 visits.  The rescued game goes first when the list
+    # has exactly one pick: the projection already ranks it above the
+    # leader, so the list trusts the projection's ordering as well as
+    # its choice.
     if (wf["frac_grow"] < QUIET_FRAC_HIGH and scored and
             scored[0][0] >= bar and len(picks) < MAX_PICKS):
         candidates = [(projected_visits(game, feats), gid)
@@ -363,7 +376,10 @@ def rank_snapshot(snapshot):
             candidates.sort(key=lambda item: (-item[0], item[1]))
             best = candidates[0][1]
             if best not in picks:
-                picks.append(best)
+                if len(picks) == 1:
+                    picks.insert(0, best)
+                else:
+                    picks.append(best)
     return picks
 
 

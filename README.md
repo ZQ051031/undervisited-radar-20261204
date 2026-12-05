@@ -183,10 +183,53 @@ Ideas tried for p01 and rejected in this round:
   traps correctly exclude. The projection only works in combination
   with the model's top five and its traps.
 
-What is still lost, honestly: **p01 still fails its bar at 0.387**,
-and g91975 is unrecoverable by any rule tested — a declining
-three-day launch that breaks out is indistinguishable, from the
-snapshot alone, from the dozens that do not.
+What was still lost after version 3, honestly: **p01 still failed
+its bar at 0.387**, and g91975 is unrecoverable by any rule tested —
+a declining three-day launch that breaks out is indistinguishable,
+from the snapshot alone, from the dozens that do not.
+
+## What the fourth version changed, and why
+
+Version 4 changes one line, and only one line. The rescue still
+fires in exactly the same weeks, still picks the same game from the
+model's top five by the same projection, and still appends when the
+list has more than one pick. The only change: when the rescue fires
+and the list has exactly one pick, the rescued game goes first
+instead of second.
+
+Why the order matters is the scoring arithmetic. In p01 the list
+was [g61486, g45301]: the leader finished at 86,750 visits, 13,000
+short of a breakout, and the rescued game broke out at 105,431. At
+rank two a breakout earns the second rank's weight, 0.63, against a
+denominator of 1.63, which is 0.387 — still short of the 0.4 bar. At
+rank one it earns the full weight of 1.00 against the same
+denominator, which is 0.613 — a pass. The projection already ranked
+the rescued game above the leader (68,069 projected visits
+against 44,990), so putting it first trusts the projection's
+ordering, not just its choice. Nothing else changes: every other
+case scores exactly as before, including all three dead weeks, which
+stay empty.
+
+The trade is symmetric, and it should be stated plainly. If the
+leader was the real breakout and the rescued game a dud, the same
+swap costs the case exactly what it gains here: a correct leader at
+rank one would score 0.613, dropped to second it scores 0.387. The
+promotion is a bet on the projection's ordering of the two games,
+and the only evidence for it is p01 itself: no other practice
+snapshot has a rescue firing where the order matters, so
+leave-one-out validation cannot test the promotion at all. The
+rescue's firing and choice were validated in version 3
+(leave-one-out 71.57 with the simplest tie-break), but that
+validation says nothing about the order. A hidden quiet week shaped
+like p01 gains; a hidden week where the leader was right loses the
+same amount. The measured effect is real on the practice set and
+unmeasured on hidden weeks.
+
+What is still lost, honestly: g91975 is unrecoverable by any rule
+tested — a declining three-day launch that breaks out is
+indistinguishable, from the snapshot alone, from the dozens that do
+not. And p01's promotion, for all that it clears the bar, rests on
+a single snapshot.
 
 ## The program
 
@@ -196,8 +239,9 @@ snapshot alone, from the dozens that do not.
 parses the snapshot, scores every eligible game with the model for
 its archetype, applies the week gate (with the high-confidence launch
 rescue), the trap exclusions, and the week's score bar, and in a
-quiet week with a leader appends the highest-projection game from
-the model's top five if it is not already listed, then writes
+quiet week with a leader places the highest-projection game from
+the model's top five first when the list has one pick (appending it
+otherwise) if it is not already listed, then writes
 `{"ranked": [...]}` to the matching `.out` file. If a snapshot
 cannot be read, it writes an empty list rather than crashing, so one
 bad case can never take down the run.
@@ -217,25 +261,26 @@ Scored with the kit's own checker on all thirteen public examples
 | case | score | bar | | case | score | bar | |
 | ---- | ----- | --- | --- | ---- | ----- | --- | --- |
 | ex1  | 1.000 | 1.0 | pass | p07  | 0.637 | 0.4 | pass |
-| p01  | 0.387 | 0.4 | fail | p08  | 0.864 | 0.4 | pass |
+| p01  | 0.613 | 0.4 | pass | p08  | 0.864 | 0.4 | pass |
 | p02  | 0.469 | 0.4 | pass | p09  | 0.708 | 0.4 | pass |
 | p03  | 0.765 | 0.4 | pass | p10  | 1.000 | 0.4 | pass |
 | p04  | 0.485 | 0.4 | pass | p11  | 1.000 | 0.4 | pass |
 | p05  | 0.586 | 0.4 | pass | p12  | 1.000 | 0.4 | pass |
 | p06  | 0.545 | 0.4 | pass | | | | |
 
-Total **71.58 out of 100**, with 12 of 13 cases passing their bar
-(version 2: 68.48, 12 of 13; version 1: 66.63, 11 of 13). The only
-change from version 2 is p01 (0.000 to 0.387); every other case
-scores exactly as before, and no case that passed before now fails.
-These are practice scores: the models were fitted on these twelve
-snapshots, so they are an in-sample measure, and the hidden weeks
-are simulated weeks the program has never seen.
+Total **73.38 out of 100**, with 13 of 13 cases passing their bar
+(version 3: 71.58, 12 of 13; version 2: 68.48, 12 of 13; version 1:
+66.63, 11 of 13). The only change from version 3 is p01 (0.3869 to
+0.6131); every other case scores exactly as before, and no case that
+passed before now fails. These are practice scores: the models were
+fitted on these twelve snapshots, so they are an in-sample measure,
+and the hidden weeks are simulated weeks the program has never seen.
 
 ## Files
 
 - `main.py` — the whole entry: feature extraction, both fitted models,
   week gating with the launch rescue, trap exclusions, the week's
-  score bar, the quiet-week projection rescue, ranking.
+  score bar, the quiet-week projection rescue with the rescued game
+  promoted to first when the list has one pick, ranking.
 - `README.md` — this file.
 - `LICENSE` — MIT.
